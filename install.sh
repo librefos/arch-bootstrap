@@ -17,7 +17,7 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 # Usage: ./install.sh <target-disk> <profile>
-#  (e.g. ./install.sh /dev/nvme0n1 amd)
+#  (e.g. ./install.sh /dev/nvme0n1 amd; profiles: amd, intel, generic)
 
 set -euo pipefail
 
@@ -139,8 +139,64 @@ case "${PROFILE,,}" in
     # 6 GiB covers a 4 GB hibernation image with headroom.
     readonly SWAPFILE_SIZE='6g'
     ;;
+  generic)
+    # The fallback for a machine nobody has profiled yet. The two arms above
+    # are hand-picked for hardware that was measured; this one detects what it
+    # can and takes the safe option wherever it cannot. It is meant to get an
+    # unknown machine installed, after which its real hardware can be read off
+    # and given an arm of its own.
+    info -- "Loading generic profile (detecting hardware)..."
+
+    # Assumes integrated graphics, so the CPU vendor names the KMS module too.
+    # A module for a GPU that is not there is loaded and then does nothing.
+    # amd_pstate=active is safe to ask for on firmware that does not expose
+    # CPPC: the driver declines and the kernel falls back to acpi-cpufreq.
+    # post_install.sh picks the governor from whichever driver actually won.
+    CPU_VENDOR=$(awk -F': ' '/^vendor_id/ { print $2; exit }' /proc/cpuinfo)
+    readonly CPU_VENDOR
+    case "$CPU_VENDOR" in
+      AuthenticAMD)
+        readonly UCODE_PKG='amd-ucode'
+        readonly KMS_MODULE='amdgpu'
+        readonly PSTATE_FLAG='amd_pstate=active'
+        ;;
+      GenuineIntel)
+        readonly UCODE_PKG='intel-ucode'
+        readonly KMS_MODULE='i915'
+        readonly PSTATE_FLAG='intel_pstate=active'
+        ;;
+      *)
+        info -e "Unsupported CPU vendor '$CPU_VENDOR' for the generic profile."
+        ;;
+    esac
+
+    # The whole metapackage, which the other two arms go out of their way to
+    # avoid. The Wi-Fi chip is unknown here, and a missing blob means a
+    # machine with no network to fetch the missing blob with. sof-firmware
+    # rides along for the same reason: no way to tell from here whether the
+    # audio path wants it.
+    readonly FW_PKG='linux-firmware sof-firmware'
+    # Covers Wi-Fi and wired alike; `nmtui` is the first-boot way online.
+    readonly NET_PKG='networkmanager'
+
+    # Same two option strings as the arms above, chosen by asking the disk.
+    # An unreadable answer is treated as non-rotational: Btrfs detects a
+    # rotational disk on its own, so the worst case is a missing autodefrag.
+    DISK_ROTATIONAL=$(cat "/sys/block/${DISK##*/}/queue/rotational" 2>/dev/null \
+                      || true)
+    readonly DISK_ROTATIONAL
+    if [[ "$DISK_ROTATIONAL" == '1' ]]; then
+      readonly MOUNT_OPTS='noatime,compress=zstd:1,autodefrag,commit=120'
+    else
+      readonly MOUNT_OPTS='noatime,compress=zstd,ssd,discard=async,space_cache=v2'
+    fi
+    # Nothing driver-specific on an unknown panel, and no hibernation: both
+    # are opt-in once the machine has an arm of its own.
+    readonly EXTRA_CMDLINE=''
+    readonly SWAPFILE_SIZE=''
+    ;;
   *)
-    info -e "Invalid profile '$PROFILE'. Must be 'amd' or 'intel'."
+    info -e "Invalid profile '$PROFILE'. Must be 'amd', 'intel' or 'generic'."
     ;;
 esac
 
@@ -351,7 +407,7 @@ readonly LUKS_UUID
 arch-chroot /mnt /usr/bin/env \
   TIMEZONE="$TIMEZONE" KEYMAP="$KEYMAP" FONT="$FONT" HOSTNAME="$HOSTNAME" \
   LUKS_UUID="$LUKS_UUID" KMS_MODULE="$KMS_MODULE" PSTATE_FLAG="$PSTATE_FLAG" \
-  PROFILE="$PROFILE" UNATTENDED="$UNATTENDED" EXTRA_CMDLINE="$EXTRA_CMDLINE" \
+  NET_PKG="$NET_PKG" UNATTENDED="$UNATTENDED" EXTRA_CMDLINE="$EXTRA_CMDLINE" \
 /bin/bash <<'CHROOT'
 set -euo pipefail
 
@@ -361,7 +417,9 @@ hwclock --systohc
 sed --in-place '/^#en_US.UTF-8/s/#//' /etc/locale.gen
 locale-gen
 
-if [[ "$PROFILE" == 'amd' ]]; then
+# NET_PKG empty means no network package was pacstrapped, so the wired-only
+# systemd-networkd that ships in base is the stack. Otherwise NetworkManager.
+if [[ -z "$NET_PKG" ]]; then
   mkdir --parents /etc/systemd/network
   cat <<'NET' > /etc/systemd/network/20-wired.network
 [Match]
@@ -375,7 +433,7 @@ IPv6PrivacyExtensions=kernel
 RouteMetric=10
 NET
   systemctl enable systemd-networkd
-elif [[ "$PROFILE" == 'intel' ]]; then
+else
   systemctl enable NetworkManager
 fi
 systemctl enable systemd-resolved

@@ -97,6 +97,15 @@ case "$PROFILE" in
     # Desktop: US keyboard driven as US-International for dead-key accents.
     readonly XKB_LAYOUT='us'
     readonly XKB_VARIANT='intl'
+    readonly NET_SERVICE='systemd-networkd'
+    # 32 GB, an NVMe SSD and no battery.
+    readonly LOW_RAM=''
+    readonly ROOT_ROTATIONAL=''
+    readonly LAPTOP=''
+    readonly LID_ACTION=''
+    # Queue TPM enrollment even when Secure Boot keys could not be enrolled
+    # during this run: on this machine that is a step still to be done.
+    readonly TPM_ALWAYS_QUEUE='yes'
     ;;
   intel)
     info -- "Applying Intel Celeron configuration..."
@@ -119,6 +128,115 @@ case "$PROFILE" in
     # Laptop: native Brazilian ABNT2 keyboard.
     readonly XKB_LAYOUT='br'
     readonly XKB_VARIANT=''
+    readonly NET_SERVICE='NetworkManager'
+    # 4 GB, a 5400 RPM disk, and a lid that hibernates into the swapfile
+    # install.sh created for it.
+    readonly LOW_RAM='yes'
+    readonly ROOT_ROTATIONAL='yes'
+    readonly LAPTOP='yes'
+    readonly LID_ACTION='suspend-then-hibernate'
+    readonly TPM_ALWAYS_QUEUE='yes'
+    ;;
+  generic)
+    # The counterpart of the generic arm in install.sh: every value the two
+    # arms above hardcode is read off the running machine instead, and where
+    # it cannot be read the conservative choice is taken.
+    info -- "Applying generic configuration (detecting hardware)..."
+
+    # PCI vendor IDs of whatever DRM cards the kernel brought up: 0x1002 is
+    # AMD, 0x8086 Intel. Anything else (a VM, a GPU this script has no
+    # packages for) gets mesa alone and no forced VA-API driver.
+    GPU_VENDORS=$(cat /sys/class/drm/card*/device/vendor 2>/dev/null || true)
+    readonly GPU_VENDORS
+    if [[ "$GPU_VENDORS" == *0x1002* ]]; then
+      readonly GPU_PKGS='vulkan-radeon'
+      readonly VAAPI_ENV='radeonsi'
+    elif [[ "$GPU_VENDORS" == *0x8086* ]]; then
+      readonly GPU_PKGS='vulkan-intel intel-media-driver'
+      readonly VAAPI_ENV='iHD'
+    else
+      readonly GPU_PKGS=''
+      readonly VAAPI_ENV=''
+    fi
+
+    # A battery is what makes a machine a laptop as far as this script cares.
+    if compgen -G '/sys/class/power_supply/BAT*' > /dev/null; then
+      readonly LAPTOP='yes'
+      readonly PROFILE_PKGS='earlyoom brightnessctl'
+      # Plain suspend. install.sh creates no swapfile for this profile, and
+      # logind does nothing at all on a lid close that asks for a hibernation
+      # the system cannot perform.
+      readonly LID_ACTION='suspend'
+    else
+      readonly LAPTOP=''
+      readonly PROFILE_PKGS=''
+      readonly LID_ACTION=''
+    fi
+
+    # Below 6 GiB gets the Celeron's memory policy, anything else the
+    # desktop's. MemTotal is in kB and always a little short of the nominal
+    # size, so an "8 GB" machine lands comfortably on the roomy side.
+    MEM_KB=$(awk '/^MemTotal:/ { print $2 }' /proc/meminfo)
+    readonly MEM_KB
+    if (( MEM_KB < 6 * 1024 * 1024 )); then
+      readonly LOW_RAM='yes'
+      readonly MAKE_THREADS='-j2 -l2.5'
+      readonly ZRAM_SIZE='ram * 1.5'
+      readonly ZRAM_RESIDENT='ram / 2'
+    else
+      readonly LOW_RAM=''
+      MAKE_THREADS="-j$(nproc)"
+      readonly MAKE_THREADS
+      readonly ZRAM_SIZE='ram / 2'
+      readonly ZRAM_RESIDENT=''
+    fi
+
+    # The governor has to match the driver that actually loaded, which is
+    # not knowable from the CPU model: amd_pstate only takes over when the
+    # firmware exposes CPPC, and otherwise the kernel quietly falls back to
+    # acpi-cpufreq. That matters because `powersave` means opposite things.
+    # Under intel_pstate and amd-pstate-epp it is the dynamic governor and
+    # EPP is the real knob; under every other driver it pins the CPU to its
+    # lowest frequency, and schedutil is the dynamic one.
+    SCALING_DRIVER=$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_driver \
+                     2>/dev/null || true)
+    readonly SCALING_DRIVER
+    case "$SCALING_DRIVER" in
+      intel_pstate|amd-pstate-epp)
+        readonly CPU_GOVERNOR='powersave'
+        if [[ -n "$LAPTOP" ]]; then
+          readonly CPU_EPP='balance_power'
+        else
+          readonly CPU_EPP='balance_performance'
+        fi
+        ;;
+      *)
+        readonly CPU_GOVERNOR='schedutil'
+        readonly CPU_EPP=''
+        ;;
+    esac
+
+    # Same question tests/assertions.sh asks in rotational(): resolve the
+    # root mount to its device and let lsblk answer for the stack under it.
+    ROOT_SRC=$(findmnt --noheadings --output SOURCE --target / | head -1)
+    ROOT_SRC=${ROOT_SRC%%\[*}
+    readonly ROOT_SRC
+    if [[ "$(lsblk --noheadings --output ROTA "$ROOT_SRC" 2>/dev/null \
+             | head -1 | tr -d ' ')" == '1' ]]; then
+      readonly ROOT_ROTATIONAL='yes'
+    else
+      readonly ROOT_ROTATIONAL=''
+    fi
+
+    readonly NET_SERVICE='NetworkManager'
+    # A guess, and the one value here that cannot be detected: ABNT2.
+    readonly XKB_LAYOUT='br'
+    readonly XKB_VARIANT=''
+    # Passphrase-only is a supported end state for this profile. Firmware
+    # nobody has tested may never reach Setup Mode, and a service that
+    # greets every boot with a five second "enable Secure Boot" notice is
+    # then pure noise. Enrolled keys still queue the enrollment as usual.
+    readonly TPM_ALWAYS_QUEUE=''
     ;;
   *)
     info -e "Hardware profile not found in /root/.deploy_profile. Aborting."
@@ -183,11 +301,7 @@ info -s 'Checking Network Connectivity'
 if ! ping -c 1 -W 3 archlinux.org > /dev/null 2>&1; then
   info -w 'No network connectivity detected. Attempting network restart...'
 
-  if [[ "$PROFILE" == 'amd' ]]; then
-    systemctl restart systemd-networkd
-  elif [[ "$PROFILE" == 'intel' ]]; then
-    systemctl restart NetworkManager
-  fi
+  systemctl restart "$NET_SERVICE"
   systemctl restart systemd-resolved
 
   info -- 'Waiting 5 seconds for DHCP lease...'
@@ -288,7 +402,7 @@ sed --in-place \
 # '!', so it no longer matches.
 sed --in-place '/^OPTIONS=/s/ debug/ !debug/' /etc/makepkg.conf
 
-if [[ "$PROFILE" == 'intel' ]]; then
+if [[ -n "$LOW_RAM" ]]; then
   # LTO link steps are memory hungry and can exceed this machine's 4 GB.
   # On the desktop lto is a genuine win that 32 GB absorbs comfortably.
   sed --in-place '/^OPTIONS=/s/ lto/ !lto/' /etc/makepkg.conf
@@ -491,8 +605,15 @@ WantedBy=multi-user.target
 UNIT
 
 # Marker gates the service via ConditionPathExists; removed on success.
-install --mode 0644 /dev/null /var/lib/tpm2-enroll.pending
-systemctl enable tpm2-enroll.service
+# The script and the unit above are written either way, so a machine that
+# skips this can still be queued later by hand with these same two lines.
+if [[ -n "$SECUREBOOT_ENROLLED" || -n "$TPM_ALWAYS_QUEUE" ]]; then
+  install --mode 0644 /dev/null /var/lib/tpm2-enroll.pending
+  systemctl enable tpm2-enroll.service
+else
+  info -w 'No Secure Boot keys enrolled: TPM 2.0 enrollment is NOT queued.'
+  info -w 'The disk unlocks with the LUKS passphrase on every boot.'
+fi
 
 #---------------------------- Security Integration (UFW, TPM2, Secure Boot) ---
 #--- Performance Tuning & Graphics --------------------------------------------
@@ -551,7 +672,7 @@ rm --force /etc/default/cpupower
 
 systemctl enable btrfs-scrub.timer btrfs-balance.timer
 
-if [[ "$PROFILE" == 'amd' ]]; then
+if [[ -z "$ROOT_ROTATIONAL" ]]; then
   # The NM610 PRO is a DRAM-less design leaning on Host Memory Buffer, so
   # keeping its translation layer supplied with free blocks matters more than
   # it would on a DRAM-equipped drive. discard=async covers the common case;
@@ -584,7 +705,7 @@ Section "InputClass"
 EndSection
 EOF
 
-if [[ "$PROFILE" == 'intel' ]]; then
+if [[ -n "$LAPTOP" ]]; then
   info -- 'Configuring libinput to enable touchpad tapping...'
   mkdir --parents /etc/X11/xorg.conf.d
   cat <<'EOF' > /etc/X11/xorg.conf.d/30-touchpad.conf
@@ -600,10 +721,12 @@ fi
 #-------------------------------------------- Performance Tuning & Graphics ---
 #--- Laptop Power Management --------------------------------------------------
 
-# Everything below is intel-only. Implemented as explicit config files rather
+# Everything below is laptop-only. Implemented as explicit config files rather
 # than by adopting TLP, so every setting stays visible in this repository
-# instead of living in /etc/tlp.conf.
-if [[ "$PROFILE" == 'intel' ]]; then
+# instead of living in /etc/tlp.conf. The two modprobe files name Intel
+# drivers; on a machine without them they are options for a module that
+# never loads, which modprobe ignores.
+if [[ -n "$LAPTOP" ]]; then
   info -s 'Laptop Power Management'
 
   if [[ -n "$PROFILE_PKGS" ]]; then
@@ -658,9 +781,9 @@ EOF
   # observable, inside X (xprintidle and a user timer, or a screen locker
   # that owns the policy), never here.
   mkdir --parents /etc/systemd/logind.conf.d /etc/systemd/sleep.conf.d
-  cat <<'EOF' > /etc/systemd/logind.conf.d/laptop.conf
+  cat <<EOF > /etc/systemd/logind.conf.d/laptop.conf
 [Login]
-HandleLidSwitch=suspend-then-hibernate
+HandleLidSwitch=$LID_ACTION
 HandleLidSwitchExternalPower=lock
 IdleAction=ignore
 EOF
@@ -746,7 +869,10 @@ info -- 'Configuring hardware acceleration via environment variables...'
 [[ ! -f /etc/environment ]] && install --mode 0644 /dev/null /etc/environment
 # Strip any prior entry first so re-running the script never stacks duplicates.
 sed --in-place '/^LIBVA_DRIVER_NAME=/d' /etc/environment
-printf 'LIBVA_DRIVER_NAME=%s\n' "$VAAPI_ENV" >> /etc/environment
+# Empty means the GPU was not recognised; let libva pick for itself.
+if [[ -n "$VAAPI_ENV" ]]; then
+  printf 'LIBVA_DRIVER_NAME=%s\n' "$VAAPI_ENV" >> /etc/environment
+fi
 
 #---------------------------------------------------- Web Browser (Firefox) ---
 #--- Snapper and Automatic Btrfs Snapshots ------------------------------------
@@ -757,7 +883,7 @@ pacman --sync --noconfirm snapper snap-pac
 
 [[ ! -f /etc/snapper/configs/root ]] && snapper --config root create-config /
 
-if [[ "$PROFILE" == 'intel' ]]; then
+if [[ -n "$ROOT_ROTATIONAL" ]]; then
   # Every timeline snapshot is write I/O on a 5400 RPM disk. snap-pac's
   # pre/post-pacman pair is the one actually worth its cost, and is untouched.
   readonly SNAP_MIN_AGE_SEC='3600'
@@ -897,6 +1023,12 @@ if [[ -n "$SECUREBOOT_ENROLLED" ]]; then
   info -- '     LUKS passphrase and a new PIN, then enrollment finishes itself.'
   info -- '  4. From then on the disk unlocks with your PIN (no passphrase).'
   info -- 'If Secure Boot stays disabled, enrollment safely retries each boot.'
+elif [[ -z "$TPM_ALWAYS_QUEUE" ]]; then
+  info -w 'Secure Boot keys were not enrolled (firmware not in Setup Mode).'
+  info -w 'On this profile that is a supported end state: the disk is still'
+  info -w 'encrypted and unlocks with the LUKS passphrase on every boot.'
+  info -w 'Leave Secure Boot DISABLED in the firmware; the UKI is unsigned.'
+  info -w 'To add Secure Boot and TPM unlock later, see HACKING.'
 else
   info -w '=============================================================='
   info -w 'SECURE BOOT KEYS WERE NOT ENROLLED.'

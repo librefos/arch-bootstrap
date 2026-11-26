@@ -266,6 +266,17 @@ suite_baseline()
            firmware=( linux-firmware-amdgpu linux-firmware-realtek ) ;;
     intel) kms='i915';   pstate='intel_pstate=active'; ucode='intel-ucode'
            firmware=( linux-firmware-intel linux-firmware-realtek ) ;;
+    generic)
+      # Detected by install.sh from the CPU vendor, so derive the expectation
+      # from the same fact. Only meaningful on the machine that was installed:
+      # in the VM and on real hardware it is, by construction.
+      if grep --quiet 'AuthenticAMD' /proc/cpuinfo; then
+        kms='amdgpu'; pstate='amd_pstate=active';   ucode='amd-ucode'
+      else
+        kms='i915';   pstate='intel_pstate=active'; ucode='intel-ucode'
+      fi
+      # The one profile that takes the metapackage, deliberately.
+      firmware=( linux-firmware sof-firmware ) ;;
     *)     printf 'unknown profile: %s\n' "$profile" >&2; return 1 ;;
   esac
 
@@ -291,7 +302,9 @@ suite_baseline()
 
   printf '\n%b== Mount options ==%b\n' "$(tput bold)" "$(tput sgr0)"
   local opt
-  if [[ "$profile" == 'amd' ]]; then
+  # generic chooses between the two layouts by asking the disk.
+  if [[ "$profile" == 'amd' ]] \
+     || { [[ "$profile" == 'generic' ]] && ! rotational "$root"; }; then
     for opt in 'noatime' 'compress=zstd' 'ssd' 'discard=async' 'space_cache=v2'; do
       mounted "root carries $opt" "$root" "$opt"
     done
@@ -400,7 +413,7 @@ suite_baseline()
 
   # Nothing should ever pull the catch-all firmware set. On intel that is the
   # regression this profile actually had; on amd it would be just as wrong.
-  absent "$root" 'linux-firmware'
+  [[ "$profile" != 'generic' ]] && absent "$root" 'linux-firmware'
 
   printf '\n%b== Services and handoff ==%b\n' "$(tput bold)" "$(tput sgr0)"
   enabled "$root" 'systemd-resolved.service'
@@ -463,6 +476,10 @@ suite_post()
 
   if [[ "$profile" == 'amd' ]]; then
     governor='performance'; epp=''
+  elif [[ "$profile" == 'generic' ]]; then
+    # Chosen from the scaling driver at install time; either is legitimate,
+    # and suite_live checks the kernel agrees with whichever was written.
+    governor='(powersave|schedutil)'; epp=''
   else
     governor='powersave';   epp='balance_power'
   fi
@@ -489,6 +506,23 @@ suite_post()
     printf '\n%b== Desktop only ==%b\n' "$(tput bold)" "$(tput sgr0)"
     # The NM610 PRO is DRAM-less; keep its translation layer supplied.
     enabled "$root" 'fstrim.timer'
+  elif [[ "$profile" == 'generic' ]]; then
+    printf '\n%b== Generic only ==%b\n' "$(tput bold)" "$(tput sgr0)"
+    enabled "$root" 'NetworkManager.service'
+    # Passphrase-only is a supported end state here: without enrolled keys
+    # the enrollment service must not be left nagging on every boot.
+    if [[ ! -d "${root%/}/var/lib/sbctl/keys" ]]; then
+      check 'TPM enrollment is not queued without Secure Boot keys' \
+        bash -c "! test -e '${root%/}/var/lib/tpm2-enroll.pending'"
+    fi
+    if compgen -G '/sys/class/power_supply/BAT*' > /dev/null; then
+      # No swapfile on this profile, so the lid must not ask to hibernate.
+      has 'lid closes to plain suspend' \
+          "${root}/etc/systemd/logind.conf.d/laptop.conf" '^HandleLidSwitch=suspend$'
+      enabled "$root" 'earlyoom.service'
+    else
+      nb 'laptop configuration (no battery on this machine)'
+    fi
   else
     printf '\n%b== Laptop only ==%b\n' "$(tput bold)" "$(tput sgr0)"
     check 'wifi runtime power saving' \
@@ -640,6 +674,10 @@ suite_live()
   # read here in a VM. The claim is real but only the hardware can answer it.
   local governor='performance'
   [[ "$profile" == 'intel' ]] && governor='powersave'
+  # generic: whatever post_install.sh wrote is what the kernel must show.
+  [[ "$profile" == 'generic' ]] && \
+    governor=$(sed --quiet 's/^GOVERNOR="\(.*\)"$/\1/p' \
+               /etc/default/cpupower-service.conf 2>/dev/null)
   if [[ -r /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor ]]; then
     check "live governor is $governor" \
       bash -c "grep -qx '$governor' /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"

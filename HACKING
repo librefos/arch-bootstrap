@@ -100,6 +100,7 @@ no failed units, and is silently misconfigured anyway.
 
      ./tests/vm.sh --profile amd      both phases, headless, asserts
      ./tests/vm.sh --profile intel    the laptop's disk layout
+     ./tests/vm.sh --profile generic  the auto-detecting fallback
      ./tests/vm.sh --phase install    phase one only
      ./tests/vm.sh --phase post       phase two only, needs a kept disk
      ./tests/vm.sh --interactive      a console, to poke by hand
@@ -272,7 +273,7 @@ install.sh (Base System)
   Partitioning strictly assumes a UEFI + LUKS2 + Btrfs topology.
 
   The script now requires a mandatory hardware profile argument 
-  (`amd` or `intel`). Microcode, KMS modules (amdgpu/i915), and 
+  (`amd`, `intel` or `generic`). Microcode, KMS modules (amdgpu/i915), and 
   CPU scaling parameters are injected dynamically into the chroot.
 
   Everything that differs between the two machines is set in the
@@ -300,6 +301,17 @@ install.sh (Base System)
   shared tokens. zswap.enabled=0 is deliberately NOT in it: it is
   shared by both profiles and lives in the base string.
 
+  The network stack follows NET_PKG, not the profile name: empty
+  means systemd-networkd from base, anything else NetworkManager.
+
+  The `generic` arm is the one place a per-profile value is computed
+  instead of written down. It reads the CPU vendor from /proc/cpuinfo
+  (microcode, KMS module, pstate flag -- integrated graphics is
+  assumed) and the target disk's queue/rotational (which of the two
+  MOUNT_OPTS strings applies). Everything it cannot detect takes the
+  safe value: full linux-firmware and sof-firmware, NetworkManager,
+  no EXTRA_CMDLINE, no swapfile.
+
   Chroot operations are isolated via heredoc (`<<'CHROOT'`).
   Required environment variables are explicitly injected into the
   `env` command to prevent premature expansion by the host shell.
@@ -316,7 +328,53 @@ post_install.sh (Post-installation)
 
   As in install.sh, per-profile values belong in the `case` block at
   the top: GPU_PKGS, VAAPI_ENV, MAKE_THREADS, CPU_GOVERNOR, CPU_EPP,
-  ZRAM_SIZE, ZRAM_RESIDENT, PROFILE_PKGS, XKB_LAYOUT, XKB_VARIANT.
+  ZRAM_SIZE, ZRAM_RESIDENT, PROFILE_PKGS, XKB_LAYOUT, XKB_VARIANT,
+  NET_SERVICE, LOW_RAM, ROOT_ROTATIONAL, LAPTOP, LID_ACTION and
+  TPM_ALWAYS_QUEUE. The last six are what the body tests, never the
+  profile name: "is this a laptop" and "is this the intel profile"
+  stopped being the same question when `generic` arrived.
+
+  The `generic` arm detects all of them on the running machine: GPU
+  from the DRM cards' PCI vendor IDs, LAPTOP from the presence of a
+  battery, the memory policy from MemTotal (under 6 GiB is LOW_RAM),
+  ROOT_ROTATIONAL from lsblk, and the governor from the scaling
+  driver that actually loaded. That last one matters: `powersave` is
+  the dynamic governor under intel_pstate and amd-pstate-epp, and
+  pins the CPU to its lowest frequency under acpi-cpufreq, which is
+  what an AMD machine silently falls back to when its firmware does
+  not expose CPPC. On any other driver generic writes schedutil.
+
+  LID_ACTION is `suspend` on generic because it has no swapfile, and
+  logind does nothing on a lid close that asks for a hibernation the
+  system cannot perform.
+
+  TPM_ALWAYS_QUEUE empty (generic only) means tpm2-enroll.service is
+  enabled only if sbctl enrolled keys during this run. The script
+  and the unit are still written. To add Secure Boot to such a
+  machine later: put the firmware in Setup Mode, boot, then
+
+    sbctl create-keys && sbctl enroll-keys --microsoft
+    sbctl sign --save /boot/EFI/Linux/arch-linux.efi
+    sbctl sign --save /boot/EFI/Linux/arch-linux-fallback.efi
+    sbctl sign --save /boot/EFI/systemd/systemd-bootx64.efi
+    sbctl sign --save /boot/EFI/BOOT/BOOTX64.EFI
+    install --mode 0644 /dev/null /var/lib/tpm2-enroll.pending
+    systemctl enable tpm2-enroll.service
+
+  and enable Secure Boot in the firmware on the next reboot.
+
+  Acer (InsydeH2O) firmware, collected from reports on other Acer
+  models and NOT yet verified on the Aspire 5 A515-45 itself:
+  F2 enters setup; F12 Boot Menu has to be enabled under Main. The
+  Secure Boot options stay greyed out until a Supervisor Password is
+  set under Security. Setup Mode is "Erase all Secure Boot Setting"
+  under Security, which on some units is only selectable while
+  Secure Boot is enabled; at least one report has sbctl still
+  showing Setup Mode off afterwards. If the firmware does not list
+  the installed system at all, use "Select an UEFI file as trusted
+  for executing" on EFI/systemd/systemd-bootx64.efi; the prompt that
+  follows is a boot description, not a confirmation. First network
+  after phase one is `nmtui`.
 
   CPU scaling is written to /etc/default/cpupower-service.conf with
   an UPPERCASE GOVERNOR. This is not interchangeable with

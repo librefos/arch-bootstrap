@@ -106,13 +106,27 @@ network stack is systemd-networkd on the desktop and NetworkManager on
 the laptop, which needs to roam between wireless networks; both are
 heavily restricted by UFW.
 
+A third profile, generic, exists for a machine that has not been
+profiled yet. Where the two profiles above hardcode a value that was
+measured on the real hardware, generic detects it at install time
+(CPU vendor, disk type, memory, battery, GPU, frequency scaling
+driver) and takes the safe option wherever it cannot: the whole
+linux-firmware metapackage plus sof-firmware, NetworkManager, no
+hibernation. It keeps the same LUKS2, Btrfs and UKI layout. Secure
+Boot and TPM unlock are optional on it: if the firmware is not in
+Setup Mode the machine simply unlocks with the LUKS passphrase on
+every boot, and nothing nags about it. It is a stepping stone, not a
+destination: once the machine is installed, give it a profile of its
+own. See HACKING.
+
 --- Script Execution Flow ----------------------------------------------
 
 The deployment is split into two distinct phases to maintain a minimal
 core system.
 
 install.sh (Phase 1 - Live ISO)
-  Requires a mandatory hardware profile argument (amd or intel).
+  Requires a mandatory hardware profile argument (amd, intel or
+  generic).
   Wipes the target disk, constructs the Btrfs on LUKS2 topology,
   bootstraps the base packages, and generates the UKIs. It transfers
   the Phase 2 scripts to the new filesystem before reboot.

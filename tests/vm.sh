@@ -26,7 +26,7 @@
 # /dev/mapper/cryptroot and the host's mirrorlist, swap and pacman.conf are not
 # at risk.
 #
-# Usage: ./tests/vm.sh [--profile amd|intel] [--interactive] [--keep]
+# Usage: ./tests/vm.sh [--profile amd|intel|generic] [--interactive] [--keep]
 #                      [--dotfiles LIST] [--pkgbuilds LIST] [--userland DIR]
 
 set -euo pipefail
@@ -94,7 +94,7 @@ while (( $# > 0 )); do
     --interactive) INTERACTIVE='yes'; shift ;;
     --keep)        KEEP='yes'; shift ;;
     -h|--help)
-      printf 'Usage: %s [--profile amd|intel] [--phase install|post|both]\n' "$0"
+      printf 'Usage: %s [--profile amd|intel|generic] [--phase install|post|both]\n' "$0"
       printf '       %*s [--interactive] [--keep]\n' ${#0} ''
       printf '       %*s [--dotfiles LIST] [--pkgbuilds LIST] [--userland DIR]\n' ${#0} ''
       printf '\n'
@@ -117,8 +117,10 @@ case "$PHASE" in
   *) info -e "Invalid phase '$PHASE'. Must be install, post or both." ;;
 esac
 
-[[ "$PROFILE" != 'amd' && "$PROFILE" != 'intel' ]] && \
-  info -e "Invalid profile '$PROFILE'. Must be 'amd' or 'intel'."
+case "$PROFILE" in
+  amd|intel|generic) ;;
+  *) info -e "Invalid profile '$PROFILE'. Must be 'amd', 'intel' or 'generic'." ;;
+esac
 
 # Model the disk each profile actually ships with. This is not cosmetic: the
 # two names take different branches of the partition-suffix logic in
@@ -133,6 +135,10 @@ esac
 # so the larger number costs nothing until it is used.
 if [[ "$PROFILE" == 'amd' ]]; then
   readonly DISK_TYPE='nvme' TARGET_DISK='/dev/nvme0n1' DISK_SIZE='20G'
+elif [[ "$PROFILE" == 'generic' ]]; then
+  # NVMe, like the laptop this profile was written for, and the larger size
+  # because generic pulls the whole linux-firmware metapackage on purpose.
+  readonly DISK_TYPE='nvme' TARGET_DISK='/dev/nvme0n1' DISK_SIZE='28G'
 else
   readonly DISK_TYPE='virtio-scsi' TARGET_DISK='/dev/sda' DISK_SIZE='28G'
 fi
